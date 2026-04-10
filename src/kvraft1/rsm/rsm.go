@@ -2,21 +2,21 @@ package rsm
 
 import (
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"6.5840/kvsrv1/rpc"
 	"6.5840/labrpc"
-	"6.5840/raft1"
+	raft "6.5840/raft1"
 	"6.5840/raftapi"
-	"6.5840/tester1"
-
+	tester "6.5840/tester1"
 )
 
 type Op struct {
-	// Your definitions here.
-	// Field names must start with capital letters,
-	// otherwise RPC will break.
+	Me  int
+	Id  int64
+	Req any
 }
-
 
 // A server (i.e., ../server.go) that wants to replicate itself calls
 // MakeRSM and must implement the StateMachine interface.  This
@@ -37,7 +37,20 @@ type RSM struct {
 	applyCh      chan raftapi.ApplyMsg
 	maxraftstate int // snapshot if log grows this big
 	sm           StateMachine
-	// Your definitions here.
+	nextOpId     int64
+	pendingByIdx map[int]pendingReq
+	shutdown     bool
+}
+
+type pendingReq struct {
+	opId int64
+	term int
+	ch   chan submitResult
+}
+
+type submitResult struct {
+	err rpc.Err
+	rep any
 }
 
 // servers[] contains the ports of the set of
@@ -61,10 +74,16 @@ func MakeRSM(servers []*labrpc.ClientEnd, me int, persister *tester.Persister, m
 		maxraftstate: maxraftstate,
 		applyCh:      make(chan raftapi.ApplyMsg),
 		sm:           sm,
+		pendingByIdx: make(map[int]pendingReq),
+		nextOpId:     (time.Now().UnixNano() << 8) | int64(me),
 	}
 	if !tester.UseRaftStateMachine {
 		rsm.rf = raft.Make(servers, me, persister, rsm.applyCh)
 	}
+	if snap := persister.ReadSnapshot(); len(snap) > 0 {
+		rsm.sm.Restore(snap)
+	}
+	go rsm.reader()
 	return rsm
 }
 
@@ -72,16 +91,95 @@ func (rsm *RSM) Raft() raftapi.Raft {
 	return rsm.rf
 }
 
-
 // Submit a command to Raft, and wait for it to be committed.  It
 // should return ErrWrongLeader if client should find new leader and
 // try again.
 func (rsm *RSM) Submit(req any) (rpc.Err, any) {
 
-	// Submit creates an Op structure to run a command through Raft;
-	// for example: op := Op{Me: rsm.me, Id: id, Req: req}, where req
-	// is the argument to Submit and id is a unique id for the op.
+	id := atomic.AddInt64(&rsm.nextOpId, 1)
+	op := Op{Me: rsm.me, Id: id, Req: req}
 
-	// your code here
-	return rpc.ErrWrongLeader, nil // i'm dead, try another server.
+	index, term, isLeader := rsm.rf.Start(op)
+	if !isLeader {
+		return rpc.ErrWrongLeader, nil
+	}
+
+	resCh := make(chan submitResult, 1)
+	rsm.mu.Lock()
+	if rsm.shutdown {
+		rsm.mu.Unlock()
+		return rpc.ErrWrongLeader, nil
+	}
+	rsm.pendingByIdx[index] = pendingReq{opId: id, term: term, ch: resCh}
+	rsm.mu.Unlock()
+
+	for {
+		select {
+		case res := <-resCh:
+			return res.err, res.rep
+		case <-time.After(10 * time.Millisecond):
+			curTerm, curLeader := rsm.rf.GetState()
+			if !curLeader || curTerm != term {
+				rsm.mu.Lock()
+				if p, ok := rsm.pendingByIdx[index]; ok && p.opId == id {
+					delete(rsm.pendingByIdx, index)
+				}
+				dead := rsm.shutdown
+				rsm.mu.Unlock()
+				if dead {
+					return rpc.ErrWrongLeader, nil
+				}
+				return rpc.ErrWrongLeader, nil
+			}
+
+			rsm.mu.Lock()
+			dead := rsm.shutdown
+			rsm.mu.Unlock()
+			if dead {
+				return rpc.ErrWrongLeader, nil
+			}
+		}
+	}
+}
+
+func (rsm *RSM) reader() {
+	for m := range rsm.applyCh {
+		if m.SnapshotValid {
+			rsm.sm.Restore(m.Snapshot)
+			continue
+		}
+		if !m.CommandValid {
+			continue
+		}
+
+		op, ok := m.Command.(Op)
+		if !ok {
+			continue
+		}
+
+		rep := rsm.sm.DoOp(op.Req)
+
+		rsm.mu.Lock()
+		if p, ok := rsm.pendingByIdx[m.CommandIndex]; ok {
+			if p.opId == op.Id {
+				p.ch <- submitResult{err: rpc.OK, rep: rep}
+			} else {
+				p.ch <- submitResult{err: rpc.ErrWrongLeader, rep: nil}
+			}
+			delete(rsm.pendingByIdx, m.CommandIndex)
+		}
+		rsm.mu.Unlock()
+
+		if rsm.maxraftstate != -1 && rsm.rf.PersistBytes() >= rsm.maxraftstate {
+			rsm.rf.Snapshot(m.CommandIndex, rsm.sm.Snapshot())
+		}
+	}
+
+	rsm.mu.Lock()
+	rsm.shutdown = true
+	for idx, p := range rsm.pendingByIdx {
+		p.ch <- submitResult{err: rpc.ErrWrongLeader, rep: nil}
+		delete(rsm.pendingByIdx, idx)
+	}
+	rsm.mu.Unlock()
 }

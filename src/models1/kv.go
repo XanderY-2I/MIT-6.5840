@@ -1,9 +1,11 @@
 package models
 
-import "github.com/anishathalye/porcupine"
+import (
+	"fmt"
+	"sort"
 
-import "fmt"
-import "sort"
+	"github.com/anishathalye/porcupine"
+)
 
 type KvInput struct {
 	Op      uint8 // 0 => get, 1 => put
@@ -27,7 +29,11 @@ var KvModel = porcupine.Model{
 	Partition: func(history []porcupine.Operation) [][]porcupine.Operation {
 		m := make(map[string][]porcupine.Operation)
 		for _, v := range history {
-			key := v.Input.(KvInput).Key
+			inp, ok := v.Input.(KvInput)
+			if !ok {
+				continue
+			}
+			key := inp.Key
 			m[key] = append(m[key], v)
 		}
 		keys := make([]string, 0, len(m))
@@ -47,9 +53,12 @@ var KvModel = porcupine.Model{
 		return KvState{"", 0}
 	},
 	Step: func(state, input, output interface{}) (bool, interface{}) {
-		inp := input.(KvInput)
-		out := output.(KvOutput)
-		st := state.(KvState)
+		inp, okIn := input.(KvInput)
+		out, okOut := output.(KvOutput)
+		st, okState := state.(KvState)
+		if !okIn || !okOut || !okState {
+			return false, state
+		}
 		switch inp.Op {
 		case 0:
 			// get
@@ -66,8 +75,11 @@ var KvModel = porcupine.Model{
 		}
 	},
 	DescribeOperation: func(input, output interface{}) string {
-		inp := input.(KvInput)
-		out := output.(KvOutput)
+		inp, okIn := input.(KvInput)
+		out, okOut := output.(KvOutput)
+		if !okIn || !okOut {
+			return "<invalid>"
+		}
 		switch inp.Op {
 		case 0:
 			return fmt.Sprintf("get('%s') -> ('%s', '%d', '%s')", inp.Key, out.Value, out.Version, out.Err)

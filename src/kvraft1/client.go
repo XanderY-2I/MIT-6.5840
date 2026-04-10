@@ -1,22 +1,23 @@
 package kvraft
 
 import (
-	"6.5840/kvsrv1/rpc"
-	"6.5840/kvtest1"
-	"6.5840/tester1"
-)
+	"time"
 
+	"6.5840/kvsrv1/rpc"
+	kvtest "6.5840/kvtest1"
+	tester "6.5840/tester1"
+)
 
 type Clerk struct {
 	clnt    *tester.Clnt
 	servers []string
-	leader int // last successful leader (index into servers[])
+	leader  int // last successful leader (index into servers[])
 	// You can add to this struct.
 }
 
 func MakeClerk(clnt *tester.Clnt, servers []string) kvtest.IKVClerk {
 	ck := &Clerk{clnt: clnt, servers: servers}
-	// You'll have to add code here.
+	ck.leader = 0
 	return ck
 }
 
@@ -35,9 +36,26 @@ func (ck *Clerk) Leader() int {
 // must match the declared types of the RPC handler function's
 // arguments. Additionally, reply must be passed as a pointer.
 func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
+	for {
+		for i := 0; i < len(ck.servers); i++ {
+			srv := (ck.leader + i) % len(ck.servers)
+			args := rpc.GetArgs{Key: key}
+			reply := rpc.GetReply{}
+			if ok := ck.clnt.Call(ck.servers[srv], "KVServer.Get", &args, &reply); !ok {
+				continue
+			}
 
-	// You will have to modify this function.
-	return "", 0, ""
+			if reply.Err == rpc.ErrWrongLeader {
+				continue
+			}
+
+			ck.leader = srv
+			if reply.Err == rpc.OK || reply.Err == rpc.ErrNoKey {
+				return reply.Value, reply.Version, reply.Err
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // Put updates key with value only if the version in the
@@ -58,6 +76,35 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 // must match the declared types of the RPC handler function's
 // arguments. Additionally, reply must be passed as a pointer.
 func (ck *Clerk) Put(key string, value string, version rpc.Tversion) rpc.Err {
-	// You will have to modify this function.
-	return ""
+	attempts := 0
+	for {
+		for i := 0; i < len(ck.servers); i++ {
+			srv := (ck.leader + i) % len(ck.servers)
+			args := rpc.PutArgs{Key: key, Value: value, Version: version}
+			reply := rpc.PutReply{}
+			attempts++
+			if ok := ck.clnt.Call(ck.servers[srv], "KVServer.Put", &args, &reply); !ok {
+				continue
+			}
+
+			if reply.Err == rpc.ErrWrongLeader {
+				continue
+			}
+
+			ck.leader = srv
+			if reply.Err == rpc.OK {
+				return rpc.OK
+			}
+			if reply.Err == rpc.ErrVersion {
+				if attempts == 1 {
+					return rpc.ErrVersion
+				}
+				return rpc.ErrMaybe
+			}
+			if reply.Err == rpc.ErrNoKey {
+				return rpc.ErrNoKey
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

@@ -2,55 +2,63 @@ package kvsrv
 
 import (
 	"6.5840/kvsrv1/rpc"
-	"6.5840/kvtest1"
-	"6.5840/tester1"
+	kvtest "6.5840/kvtest1"
+	tester "6.5840/tester1"
+	"time"
 )
 
-
+// Clerk 表示客户端对象
+// 每个 Clerk 负责与某一个 KVServer 进行 RPC 通信
 type Clerk struct {
-	clnt   *tester.Clnt
-	server string
+	clnt   *tester.Clnt // RPC 客户端，用于发送 RPC 请求
+	server string       // 服务器名称（RPC 目标）
 }
 
+// MakeClerk 创建一个新的 Clerk 客户端
+// clnt: RPC 客户端通信对象
+// server: 要连接的服务器名
 func MakeClerk(clnt *tester.Clnt, server string) kvtest.IKVClerk {
 	ck := &Clerk{clnt: clnt, server: server}
-	// You may add code here.
 	return ck
 }
 
-// Get fetches the current value and version for a key.  It returns
-// ErrNoKey if the key does not exist. It keeps trying forever in the
-// face of all other errors.
-//
-// You can send an RPC with code like this:
-// ok := ck.clnt.Call(ck.server, "KVServer.Get", &args, &reply)
-//
-// The types of args and reply (including whether they are pointers)
-// must match the declared types of the RPC handler function's
-// arguments. Additionally, reply must be passed as a pointer.
+// Get 从服务器获取指定 key 的 value 和 version
 func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
-	// You will have to modify this function.
-	return "", 0, rpc.ErrNoKey
+	for {
+		args := &rpc.GetArgs{Key: key}
+		reply := &rpc.GetReply{}
+
+		ok := ck.clnt.Call(ck.server, "KVServer.Get", args, reply)
+		if ok {
+			return reply.Value, reply.Version, reply.Err
+		}
+		// RPC 失败，等待后重试
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
-// Put updates key with value only if the version in the
-// request matches the version of the key at the server.  If the
-// versions numbers don't match, the server should return
-// ErrVersion.  If Put receives an ErrVersion on its first RPC, Put
-// should return ErrVersion, since the Put was definitely not
-// performed at the server. If the server returns ErrVersion on a
-// resend RPC, then Put must return ErrMaybe to the application, since
-// its earlier RPC might have been processed by the server successfully
-// but the response was lost, and the Clerk doesn't know if
-// the Put was performed or not.
-//
-// You can send an RPC with code like this:
-// ok := ck.clnt.Call(ck.server, "KVServer.Put", &args, &reply)
-//
-// The types of args and reply (including whether they are pointers)
-// must match the declared types of the RPC handler function's
-// arguments. Additionally, reply must be passed as a pointer.
+// Put 用于更新 key 对应的 value
 func (ck *Clerk) Put(key, value string, version rpc.Tversion) rpc.Err {
-	// You will have to modify this function.
-	return rpc.ErrNoKey
+	firstAttempt := true
+	for {
+		args := &rpc.PutArgs{
+			Key:     key,
+			Value:   value,
+			Version: version,
+		}
+		reply := &rpc.PutReply{}
+
+		ok := ck.clnt.Call(ck.server, "KVServer.Put", args, reply)
+		if ok {
+			// 如果不是第一次尝试，且服务器返回版本错误
+			if !firstAttempt && reply.Err == rpc.ErrVersion {
+				return rpc.ErrMaybe
+			}
+			return reply.Err
+		}
+
+		// RPC 失败（ok == false），标记后续为重试状态
+		firstAttempt = false
+		time.Sleep(100 * time.Millisecond)
+	}
 }
